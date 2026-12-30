@@ -1,4 +1,4 @@
-use crate::{Error, IndexPath, Indexer, Result};
+use crate::{Error, IndexPath, Indexer, Options, Result, index_path::IndexPathState};
 use std::borrow::Cow;
 use std::convert::TryInto;
 use std::mem;
@@ -193,7 +193,7 @@ impl<'a> Value<'a> {
     ///
     /// Returns an error when the existing tree structure is incompatible with
     /// the requested path (e.g. appending `a[b]=2` when `a` is already a
-    /// string).
+    /// string), or if `key` has more than 32 segments.
     pub fn append<'b: 'a, K, V>(&mut self, key: K, value: V) -> Result<'a, ()>
     where
         K: TryInto<IndexPath<'b>>,
@@ -201,10 +201,27 @@ impl<'a> Value<'a> {
         K::Error: Into<Error<'a>>,
         V::Error: Into<Error<'a>>,
     {
-        let mut index_path = key.try_into().map_err(Into::into)?;
+        let index_path = key.try_into().map_err(Into::into)?;
         let value = value.try_into().map_err(Into::into)?;
+        if index_path.len() > Options::DEFAULT_MAX_SEGMENTS {
+            return Err(Error::CouldNotParseIndexer(
+                None,
+                IndexPathState::TooDeep,
+                index_path.to_string().into(),
+            ));
+        }
+        self.append_path(index_path, value, true)
+    }
+
+    /// [`append`](Value::append), without a limit on the length of the path.
+    pub(crate) fn append_path<'b: 'a>(
+        &mut self,
+        mut index_path: IndexPath<'b>,
+        value: Value<'b>,
+        densify: bool,
+    ) -> Result<'a, ()> {
         let (self_value, error) =
-            mem::take(self).inner_append(index_path.pop_front(), index_path, value);
+            mem::take(self).inner_append(index_path.pop_front(), index_path, value, densify);
         *self = self_value;
         match error {
             Some(error) => Err(error),
@@ -390,10 +407,15 @@ impl<'a> Value<'a> {
         current_index: Option<Indexer<'b>>,
         index_path: IndexPath<'b>,
         value: Value<'b>,
+        densify: bool,
     ) -> (Self, Option<Error<'a>>) {
         match (self, current_index, value) {
             (Value::Map(mut m), Some(Indexer::String(key)), value) => {
-                let err = m.entry(key).or_default().append(index_path, value).err();
+                let err = m
+                    .entry(key)
+                    .or_default()
+                    .append_path(index_path, value, densify)
+                    .err();
                 (Value::Map(m), err)
             }
 
@@ -402,7 +424,7 @@ impl<'a> Value<'a> {
 
             (Value::Empty, Some(Indexer::String(s)), Value::Empty) => (Value::String(s), None),
             (Value::Empty, Some(Indexer::String(s)), value) => Value::Map(BTreeMap::new())
-                .inner_append(Some(Indexer::String(s)), index_path, value),
+                .inner_append(Some(Indexer::String(s)), index_path, value, densify),
 
             (Value::String(s), None, value) | (Value::String(s), Some(Indexer::Empty), value) => {
                 (Self::List(vec![Value::String(s), value]), None)
@@ -423,12 +445,23 @@ impl<'a> Value<'a> {
                 (Value::List(l), None)
             }
 
-            // Dense list + explicit [n]: promote to SparseList, then insert.
-            // If the result is contiguous 0..n, collapse back to a dense List.
-            (Value::List(l), Some(Indexer::Number(n)), value) => {
+            // Dense list + explicit [n]: update or extend the list in place, or
+            // promote to SparseList if that would leave a gap.
+            (Value::List(mut l), Some(Indexer::Number(n)), value) => {
+                if n == l.len() {
+                    l.push(Value::Empty);
+                }
+                if let Some(child) = l.get_mut(n) {
+                    let err = child.append_path(index_path, value, densify).err();
+                    return (Value::List(l), err);
+                }
                 let mut m: BTreeMap<usize, Value<'a>> = l.into_iter().enumerate().collect();
-                let err = m.entry(n).or_default().append(index_path, value).err();
-                (try_densify(m), err)
+                let err = m
+                    .entry(n)
+                    .or_default()
+                    .append_path(index_path, value, densify)
+                    .err();
+                (Value::SparseList(m), err)
             }
 
             (Value::List(mut l), Some(Indexer::String(s)), Value::Empty) => {
@@ -445,7 +478,8 @@ impl<'a> Value<'a> {
                         Value::String(s) => {
                             map.insert(s, Value::Empty);
                         }
-                        other if error.is_none() => {
+                        mut other if error.is_none() => {
+                            other.densify();
                             error = Some(Error::CouldNotConvertToMap(other));
                         }
                         _ => { /*subsequent errors currently ignored*/ }
@@ -467,8 +501,19 @@ impl<'a> Value<'a> {
             // SparseList: direct insert/update at [n].
             // If the result is contiguous 0..n, collapse to a dense List.
             (Value::SparseList(mut m), Some(Indexer::Number(n)), value) => {
-                let err = m.entry(n).or_default().append(index_path, value).err();
-                (try_densify(m), err)
+                let err = m
+                    .entry(n)
+                    .or_default()
+                    .append_path(index_path, value, densify)
+                    .err();
+                (
+                    if densify {
+                        try_densify(m)
+                    } else {
+                        Value::SparseList(m)
+                    },
+                    err,
+                )
             }
 
             (Value::SparseList(mut m), Some(Indexer::String(s)), Value::Empty) => {
@@ -486,7 +531,8 @@ impl<'a> Value<'a> {
                         Value::String(s) => {
                             map.insert(s, Value::Empty);
                         }
-                        other if error.is_none() => {
+                        mut other if error.is_none() => {
+                            other.densify();
                             error = Some(Error::CouldNotConvertToMap(other));
                         }
                         _ => {}
@@ -501,13 +547,52 @@ impl<'a> Value<'a> {
 
             // Empty + [n]: start a SparseList directly (DoS-safe)
             (Value::Empty, current_index @ Some(Indexer::Number(_)), value) => {
-                Value::SparseList(BTreeMap::new()).inner_append(current_index, index_path, value)
+                Value::new_list().inner_append(current_index, index_path, value, densify)
             }
 
-            (previous_value, indexer, new_value) => (
-                previous_value.clone(),
-                Some(Error::CouldNotAppend(previous_value, indexer, new_value)),
-            ),
+            (previous_value, indexer, new_value) => {
+                let summary = previous_value.summarize();
+                (
+                    previous_value,
+                    Some(Error::CouldNotAppend(summary, indexer, new_value)),
+                )
+            }
+        }
+    }
+
+    /// Collapse every contiguous `SparseList` in this tree to a dense `List`.
+    pub(crate) fn densify(&mut self) {
+        match self {
+            Value::Map(m) => m.values_mut().for_each(Self::densify),
+            Value::List(l) => l.iter_mut().for_each(Self::densify),
+            Value::SparseList(m) => {
+                m.values_mut().for_each(Self::densify);
+                *self = try_densify(mem::take(m));
+            }
+            Value::String(_) | Value::Empty => {}
+        }
+    }
+
+    /// A bounded-size stand-in for this value, for use in an [`Error`].
+    ///
+    /// One query can conflict with the same value thousands of times, and every
+    /// error is kept, so holding a full copy in each makes memory use quadratic
+    /// in the length of the query.
+    fn summarize(&self) -> Self {
+        const MAX_LEN: usize = 64;
+
+        match self {
+            Value::Map(_) => Self::new_map(),
+            Value::List(_) => Self::new_list(),
+            Value::SparseList(_) => Self::new_sparse_list(),
+            Value::String(s) if s.len() > MAX_LEN => {
+                let end = (0..=MAX_LEN)
+                    .rev()
+                    .find(|&i| s.is_char_boundary(i))
+                    .unwrap_or_default();
+                Value::String(format!("{}…", &s[..end]).into())
+            }
+            Value::String(_) | Value::Empty => self.clone(),
         }
     }
 }

@@ -173,7 +173,7 @@ fn encoding() {
     assert_eq!("a%5Bb%5D=%26b", q.to_string());
 
     let q = QueryStrong::parse("a%5B%5D=0%26b%3D2").unwrap();
-    assert_eq!(format!("{:?}", &q), r#"{"a[]": "0&b=2"}"#);
+    assert_eq!(format!("{q:?}"), r#"{"a[]": "0&b=2"}"#);
     assert_eq!(q.get(Indexer::from("a[]")).unwrap(), "0&b=2");
     assert_eq!(q.to_string(), "a%5B%5D=0%26b%3D2");
     assert_eq!(q.get("a%5B%5D").unwrap(), "0&b=2");
@@ -270,7 +270,7 @@ mod error_accumulation {
         assert_eq!(
             qs.errors().unwrap().to_string(),
             r#"1 error parsing "a[b]=1&a=2":
-  - could not append (`{"b": "1"}`, `None`, `"2"`)
+  - could not append (`{}`, `None`, `"2"`)
 "#
         );
     }
@@ -786,4 +786,176 @@ fn serde() {
     let q = QueryStrong::parse("a[b][]=1&b").unwrap();
     let json = serde_json::to_value(&q).unwrap();
     assert_eq!(json, serde_json::json!({"a": {"b": ["1"]}, "b": null}));
+}
+
+fn nested_key(segments: usize) -> String {
+    format!("a{}", "[b]".repeat(segments - 1))
+}
+
+#[track_caller]
+fn assert_too_deep(error: &Error<'_>, key: &str) {
+    assert!(
+        matches!(error, Error::CouldNotParseIndexer(_, _, k) if k == key),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("TooDeep"), "{error}");
+}
+
+#[test]
+fn key_nesting_is_limited() {
+    // at the limit
+    let deepest = nested_key(32);
+    let input = format!("{deepest}=v");
+    let qs = QueryStrong::parse(&input).unwrap();
+    assert_eq!(qs.get_str(&deepest), Some("v"));
+    assert_eq!(qs.to_string(), input);
+
+    let mut qs = QueryStrong::new();
+    qs.append(&deepest, "v").unwrap();
+    assert_eq!(qs.to_string(), input);
+
+    // over the limit: reported and skipped, without affecting other pairs
+    for too_deep in [nested_key(33), format!("{deepest}b"), nested_key(100_000)] {
+        let input = format!("before=1&{too_deep}=v&after=2");
+        let qs = QueryStrong::parse(&input);
+        assert_eq!(qs.to_string(), "after=2&before=1");
+        let errors = qs.errors().unwrap().errors();
+        assert_eq!(errors.len(), 1);
+        assert_too_deep(&errors[0], &too_deep);
+        assert!(QueryStrong::parse_strict(&input).is_err());
+        assert_eq!(
+            input.parse::<QueryStrong>().unwrap().to_string(),
+            "after=2&before=1"
+        );
+    }
+
+    // appending has the same limit, and leaves the value as it was
+    for segments in [33, 100_000] {
+        let too_deep = nested_key(segments);
+        let mut qs = QueryStrong::parse("before=1");
+        assert_too_deep(&qs.append(&too_deep, "v").unwrap_err(), &too_deep);
+        assert_eq!(qs.to_string(), "before=1");
+
+        // looking up a path that long is harmless
+        assert_eq!(qs.get(&too_deep), None);
+        assert_eq!(qs.take(&too_deep), None);
+    }
+}
+
+#[test]
+fn max_segments_option() {
+    let key = nested_key(40);
+    let input = format!("{key}=v");
+    let options = Options::default().with_max_segments(40);
+    let mut qs = QueryStrong::parse_with_options(&input, options.clone()).unwrap();
+    assert_eq!(qs.get_str(&key), Some("v"));
+    assert_eq!(qs.to_string(), input);
+    assert_eq!(qs.take(&key), Some("v".into()));
+
+    let too_deep = nested_key(41);
+    let input = format!("{too_deep}=v");
+    let qs = QueryStrong::parse_with_options(&input, options);
+    assert_too_deep(&qs.errors().unwrap().errors()[0], &too_deep);
+
+    let options = Options::default().with_max_segments(1);
+    let qs = QueryStrong::parse_with_options("a=1&b[c]=2&d=3", options);
+    assert_eq!(qs.to_string(), "a=1&d=3");
+    assert_too_deep(&qs.errors().unwrap().errors()[0], "b[c]");
+}
+
+#[test]
+fn conflict_errors_do_not_copy_the_existing_value() {
+    // a map is abbreviated to an empty one in the error, and kept in the tree
+    let qs = QueryStrong::parse("a[b]=1&a[c]=2&a=3&a=4");
+    assert_eq!(qs.to_string(), "a[b]=1&a[c]=2");
+    let errors = qs.errors().unwrap().errors();
+    assert_eq!(errors.len(), 2);
+    for (error, new_value) in errors.iter().zip(["3", "4"]) {
+        assert_eq!(
+            *error,
+            Error::CouldNotAppend(Value::new_map(), None, new_value.into())
+        );
+    }
+
+    // a string is cut to at most 64 bytes, on a character boundary
+    for (existing, reported) in [
+        ("x".repeat(64), "x".repeat(64)),
+        ("x".repeat(65), format!("{}…", "x".repeat(64))),
+        ("é".repeat(100), format!("{}…", "é".repeat(32))),
+        (
+            format!("x{}", "é".repeat(100)),
+            format!("x{}…", "é".repeat(31)),
+        ),
+    ] {
+        let input = format!("a={existing}&a[b]=1");
+        let qs = QueryStrong::parse(&input);
+        assert_eq!(qs.get_str("a"), Some(&*existing));
+        assert_eq!(
+            qs.errors().unwrap().errors(),
+            [Error::CouldNotAppend(
+                reported.into(),
+                Some("b".into()),
+                "1".into()
+            )]
+        );
+    }
+}
+
+#[test]
+fn numeric_indices_in_any_order() {
+    // gapless once parsed: a dense list, whatever order the indices came in
+    for input in [
+        "a[0]=0&a[1]=1&a[2]=2&a[3]=3",
+        "a[1]=1&a[0]=0&a[3]=3&a[2]=2",
+        "a[3]=3&a[2]=2&a[1]=1&a[0]=0",
+        "a[2]=2&a[0]=0&a[1]=1&a[]=3",
+        "a[]=0&a[2]=2&a[1]=1&a[3]=3",
+    ] {
+        let qs = QueryStrong::parse(input).unwrap();
+        assert!(qs["a"].is_dense_list(), "{input}");
+        assert_eq!(qs.to_string(), "a[]=0&a[]=1&a[]=2&a[]=3", "{input}");
+
+        // appending one pair at a time gives the same result as parsing
+        let mut appended = QueryStrong::new();
+        for pair in input.split('&') {
+            let (key, value) = pair.split_once('=').unwrap();
+            appended.append(key, value).unwrap();
+        }
+        assert_eq!(qs, appended, "{input}");
+    }
+
+    // still has a gap: stays sparse
+    let qs = QueryStrong::parse("a[1]=1&a[0]=0&a[3]=3").unwrap();
+    assert!(qs["a"].is_sparse_list());
+    assert_eq!(qs.to_string(), "a[0]=0&a[1]=1&a[3]=3");
+
+    // nested lists are made dense too, including one that ends up in an error
+    let qs = QueryStrong::parse("a[b][1][1]=3&a[b][1][0]=2&a[b][0]=1").unwrap();
+    assert_eq!(qs.to_string(), "a[b][]=1&a[b][][]=2&a[b][][]=3");
+    let qs = QueryStrong::parse("a[0][1]=2&a[0][0]=1&a[b]=3");
+    assert_eq!(
+        qs.errors().unwrap().errors(),
+        [Error::CouldNotConvertToMap(vec!["1", "2"].into())]
+    );
+}
+
+#[test]
+fn long_lists_with_numeric_indices() {
+    // These take well under a second, but minutes if each pair costs time in
+    // proportion to the length of the list.
+    const LEN: usize = 100_000;
+    let ascending = (0..LEN).collect::<Vec<_>>();
+    let swapped = (0..LEN).map(|i| i ^ 1).collect::<Vec<_>>();
+
+    for indices in [ascending, swapped] {
+        let input = indices
+            .iter()
+            .map(|i| format!("a[{i}]={i}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let qs = QueryStrong::parse(&input).unwrap();
+        let list = qs.get_slice("a").unwrap();
+        assert_eq!(list.len(), LEN);
+        assert!(list.iter().enumerate().all(|(i, v)| *v == i.to_string()));
+    }
 }
