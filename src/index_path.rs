@@ -44,11 +44,13 @@ impl<'a> DerefMut for IndexPath<'a> {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
+#[non_exhaustive]
 pub enum IndexPathState {
     Start,
     BracketOpen,
     BracketClose,
     End,
+    TooDeep,
 }
 
 impl FromStr for IndexPath<'static> {
@@ -66,7 +68,11 @@ impl<'a> IndexPath<'a> {
         IndexPath(self.0.into_iter().map(Indexer::into_owned).collect())
     }
 
-    pub fn parse(mut s: &'a str) -> Result<'a, Self> {
+    pub fn parse(s: &'a str) -> Result<'a, Self> {
+        Self::parse_with_max_segments(s, usize::MAX)
+    }
+
+    pub(crate) fn parse_with_max_segments(mut s: &'a str, max_segments: usize) -> Result<'a, Self> {
         let orig = s;
         use IndexPathState::*;
         let mut v = VecDeque::new();
@@ -74,6 +80,15 @@ impl<'a> IndexPath<'a> {
         loop {
             if s.is_empty() || state == End {
                 break;
+            }
+
+            // Any input left at this point is another segment or a syntax error.
+            if v.len() == max_segments {
+                return Err(Error::CouldNotParseIndexer(
+                    s.chars().next(),
+                    TooDeep,
+                    orig.into(),
+                ));
             }
 
             let (divider, current) = if let Some(divider) = memchr2(b']', b'[', s.as_bytes()) {

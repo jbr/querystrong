@@ -26,10 +26,16 @@ pub enum Error<'a> {
     ///
     /// For example, appending `a[b]=2` when `a` is already the string `"1"`.
     /// The fields are: (existing value, indexer that was tried, new value).
+    ///
+    /// The existing value is abbreviated: a map is reported as an empty map, and
+    /// a string longer than 64 bytes is cut short and ends in `…`. The value in
+    /// the tree is unchanged.
     #[error("could not append (`{0:?}`, `{1:?}`, `{2:?}`)")]
     CouldNotAppend(Value<'a>, Option<Indexer<'a>>, Value<'a>),
 
-    /// The index-path parser encountered an unexpected bracket character.
+    /// The index-path parser encountered an unexpected bracket character, or
+    /// a key with too many segments (reported as state `TooDeep`; see
+    /// [`Options::with_max_segments`](crate::Options::with_max_segments)).
     ///
     /// The fields are: the unexpected character (if any), the parser state at
     /// the time, and the full key string being parsed.

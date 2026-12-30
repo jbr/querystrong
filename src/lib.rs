@@ -69,6 +69,9 @@ pub use indexer::Indexer;
 mod index_path;
 pub use index_path::IndexPath;
 
+mod options;
+pub use options::Options;
+
 mod value;
 pub use value::Value;
 
@@ -110,6 +113,8 @@ impl<'a> QueryStrong<'a> {
     /// The returned `QueryStrong` always contains the successfully-parsed portions
     /// of the input; segments that could not be parsed are skipped and their errors
     /// are stored internally.  Retrieve them with [`errors`](QueryStrong::errors).
+    /// This includes keys with more than 32 segments; use
+    /// [`parse_with_options`](QueryStrong::parse_with_options) to change that limit.
     ///
     /// String data that does not need percent-decoding is borrowed from `s`
     /// without copying.
@@ -128,6 +133,26 @@ impl<'a> QueryStrong<'a> {
     /// assert_eq!(qs.errors().unwrap().errors().len(), 1);
     /// ```
     pub fn parse(s: &'a str) -> Self {
+        Self::parse_with_options(s, Options::default())
+    }
+
+    /// Parse a query string permissively, as [`parse`](QueryStrong::parse) does,
+    /// with settings other than the defaults.
+    ///
+    /// For the equivalent of [`parse_strict`](QueryStrong::parse_strict), call
+    /// [`into_result`](QueryStrong::into_result) on the returned value.
+    ///
+    /// ```
+    /// use querystrong::{Options, QueryStrong};
+    ///
+    /// let options = Options::default().with_max_segments(2);
+    /// assert!(
+    ///     QueryStrong::parse_with_options("a[b][c]=1", options)
+    ///         .into_result()
+    ///         .is_err()
+    /// );
+    /// ```
+    pub fn parse_with_options(s: &'a str, options: Options) -> Self {
         let mut querystrong = QueryStrong::new();
         let mut remaining = s;
 
@@ -149,7 +174,9 @@ impl<'a> QueryStrong<'a> {
                     (kv, None)
                 };
 
-                if let Err(e) = IndexPath::parse(k).and_then(|k| querystrong.append(k, v)) {
+                if let Err(e) = IndexPath::parse_with_max_segments(k, options.max_segments)
+                    .and_then(|k| querystrong.append_path(k, v.into(), false))
+                {
                     querystrong
                         .errors
                         .get_or_insert_with(|| ParseErrors::new(s))
@@ -158,6 +185,7 @@ impl<'a> QueryStrong<'a> {
             }
         }
 
+        querystrong.value.densify();
         querystrong
     }
 
