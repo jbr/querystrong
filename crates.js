@@ -1,0 +1,2 @@
+window.ALL_CRATES = [{"c":"memchr"},{"c":"proc_macro2"},{"c":"querystrong"},{"c":"quote"},{"c":"syn"},{"c":"thiserror"},{"c":"thiserror_impl"},{"c":"unicode_ident"}];
+//{"start":21,"fragment_lengths":[14,20,20,14,12,18,23,22]}
